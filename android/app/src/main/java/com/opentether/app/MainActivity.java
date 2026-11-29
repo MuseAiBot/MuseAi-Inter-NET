@@ -12,6 +12,8 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.IBinder;
 import android.os.PowerManager;
+import android.provider.Settings;
+import android.net.Uri;
 import android.widget.TextView;
 
 import java.io.*;
@@ -28,6 +30,21 @@ public class MainActivity extends Activity {
         tv.setTextSize(18);
         tv.setPadding(40, 40, 40, 40);
         setContentView(tv);
+
+        // Restart fix: ask Android not to kill the service for battery saving.
+        // START_STICKY alone is not enough on most phones, the exemption is
+        // what keeps the service alive after the app is swiped away.
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                if (pm != null && !pm.isIgnoringBatteryOptimizations(getPackageName())) {
+                    Intent batteryIntent = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                    batteryIntent.setData(Uri.parse("package:" + getPackageName()));
+                    startActivity(batteryIntent);
+                }
+            }
+        } catch (Exception ignored) {
+        }
 
         Intent intent = new Intent(this, TetherService.class);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -262,7 +279,7 @@ public class MainActivity extends Activity {
 
         @Override
         public int onStartCommand(Intent intent, int flags, int startId) {
-            return START_NOT_STICKY;
+            return START_STICKY;
         }
 
         @Override

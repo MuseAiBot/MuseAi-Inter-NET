@@ -30,6 +30,16 @@ TUN_GATEWAY = TUN_IP
 TUN_ROUTE_METRIC = 5
 TUN_INTERFACE_METRIC = 5
 
+# DNS fix: tun2socks v2.7.0 has no --dns flag, and the Android proxy is
+# TCP-only with no UDP ASSOCIATE, so plain UDP DNS to 8.8.8.8 / 1.1.1.1
+# cannot go through the tunnel. Fix: point Windows at the TUN IP for DNS
+# and run a local UDP-to-TCP forwarder that sends each DNS query over TCP
+# to 1.1.1.1:53 through the SOCKS5 proxy. DNS then goes through the phone.
+TUN_DNS_IP = TUN_IP
+UPSTREAM_DNS_HOST = "1.1.1.1"
+UPSTREAM_DNS_PORT = 53
+DNS_LISTEN_PORT = 53
+
 TEST_HOST = "api.ipify.org"
 TEST_PORT = 443
 TEST_TIMEOUT = 10
@@ -168,6 +178,135 @@ def configure_tun_interface(if_index):
     """)
     print(f"[+] Added default route via {TUN_GATEWAY} (metric {TUN_ROUTE_METRIC})")
 
+def save_dns_settings(if_index):
+    try:
+        out = ps(f"""
+            (Get-DnsClientServerAddress -InterfaceIndex {if_index} -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses |
+            ConvertTo-Json -Compress
+        """, check=False)
+        if not out:
+            return []
+        parsed = json.loads(out)
+        if isinstance(parsed, str):
+            return [parsed]
+        if isinstance(parsed, list):
+            return [str(x) for x in parsed]
+        return []
+    except Exception as e:
+        print(f"[!] Could not read original DNS settings: {e}")
+        return []
+
+def restore_dns_settings(if_index, saved):
+    try:
+        if saved:
+            addrs = ",".join(f"'{a}'" for a in saved)
+            ps(f"Set-DnsClientServerAddress -InterfaceIndex {if_index} -ServerAddresses {addrs} -ErrorAction SilentlyContinue", check=False)
+        else:
+            ps(f"Set-DnsClientServerAddress -InterfaceIndex {if_index} -ResetServerAddresses -ErrorAction SilentlyContinue", check=False)
+        print("[+] Restored original DNS settings.")
+    except Exception as e:
+        print(f"[!] Could not restore DNS settings: {e}")
+
+def configure_tun_dns(if_index):
+    ps(f"Set-DnsClientServerAddress -InterfaceIndex {if_index} -ServerAddresses '{TUN_DNS_IP}' -ErrorAction Stop")
+    print(f"[+] Set TUN DNS server to {TUN_DNS_IP} (DNS goes through the phone via TCP)")
+
+def socks5_connect_tcp(host, port, timeout=10):
+    sock = socket.create_connection(("127.0.0.1", SOCKS5_PORT), timeout=timeout)
+    sock.settimeout(timeout)
+    sock.sendall(b"\x05\x01\x00")
+    resp = sock.recv(2)
+    if resp != b"\x05\x00":
+        sock.close()
+        raise RuntimeError("SOCKS5 greeting failed")
+    ip_bytes = socket.inet_aton(host)
+    req = b"\x05\x01\x00\x01" + ip_bytes + port.to_bytes(2, "big")
+    sock.sendall(req)
+    hdr = sock.recv(10)
+    if len(hdr) < 2 or hdr[0] != 0x05 or hdr[1] != 0x00:
+        sock.close()
+        raise RuntimeError("SOCKS5 CONNECT failed")
+    return sock
+
+def dns_query_via_socks(query):
+    tcp_query = len(query).to_bytes(2, "big") + query
+    sock = socks5_connect_tcp(UPSTREAM_DNS_HOST, UPSTREAM_DNS_PORT)
+    try:
+        sock.sendall(tcp_query)
+        hdr = b""
+        while len(hdr) < 2:
+            chunk = sock.recv(2 - len(hdr))
+            if not chunk:
+                raise RuntimeError("DNS over TCP closed")
+            hdr += chunk
+        resp_len = int.from_bytes(hdr, "big")
+        data = b""
+        while len(data) < resp_len:
+            chunk = sock.recv(resp_len - len(data))
+            if not chunk:
+                raise RuntimeError("DNS over TCP truncated")
+            data += chunk
+        return data
+    finally:
+        sock.close()
+
+def dns_forwarder_loop(udp_sock, stop_event):
+    while not stop_event.is_set():
+        try:
+            udp_sock.settimeout(0.5)
+            data, addr = udp_sock.recvfrom(4096)
+        except socket.timeout:
+            continue
+        except OSError:
+            break
+        if len(data) < 12:
+            continue
+        def _handle(data=data, addr=addr):
+            try:
+                resp = dns_query_via_socks(data)
+                udp_sock.sendto(resp, addr)
+            except Exception as e:
+                print(f"[!] DNS query failed: {e}")
+        threading.Thread(target=_handle, daemon=True).start()
+
+dns_stop_event = None
+dns_thread = None
+dns_sock = None
+dns_saved = None
+
+def start_dns_forwarder(if_index):
+    global dns_stop_event, dns_thread, dns_sock, dns_saved
+    dns_saved = save_dns_settings(if_index)
+    configure_tun_dns(if_index)
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.bind((TUN_DNS_IP, DNS_LISTEN_PORT))
+    except OSError as e:
+        print(f"[!] DNS forwarder could not bind {TUN_DNS_IP}:{DNS_LISTEN_PORT}: {e} (DNS fix inactive, tunnel still works)")
+        return False
+    dns_sock = s
+    dns_stop_event = threading.Event()
+    dns_thread = threading.Thread(target=dns_forwarder_loop, args=(s, dns_stop_event), daemon=True)
+    dns_thread.start()
+    print(f"[+] DNS forwarder listening on {TUN_DNS_IP}:{DNS_LISTEN_PORT}, upstream {UPSTREAM_DNS_HOST} via SOCKS5 TCP")
+    return True
+
+def stop_dns_forwarder(if_index=None):
+    global dns_stop_event, dns_thread, dns_sock, dns_saved
+    if dns_stop_event is not None:
+        dns_stop_event.set()
+    if dns_sock is not None:
+        try:
+            dns_sock.close()
+        except OSError:
+            pass
+    dns_sock = None
+    dns_thread = None
+    dns_stop_event = None
+    if if_index is not None and dns_saved is not None:
+        restore_dns_settings(if_index, dns_saved)
+        dns_saved = None
+
 def resolve_test_ipv4():
     try:
         answers = socket.getaddrinfo(TEST_HOST, TEST_PORT, socket.AF_INET, socket.SOCK_STREAM)
@@ -246,6 +385,7 @@ def remove_tunnel_config(if_index):
 # ------------------------------------------------------------
 tunnel_iface_idx = None
 original_settings = None
+original_dns = None
 
 def cleanup():
     global tunnel_iface_idx, original_settings
@@ -256,6 +396,10 @@ def cleanup():
     tunnel_iface_idx = None
     original_settings = None
 
+    try:
+        stop_dns_forwarder(if_index)
+    except Exception as e:
+        print(f"[!] DNS cleanup warning: {e}")
     try:
         remove_tunnel_config(if_index)
     finally:
@@ -340,7 +484,7 @@ def run_tether():
     print("   OPENTETHER SYSTEM ROUTER")
     print("="*50)
     print("[!] Routes preferred IPv4 default-route traffic via Wintun/tun2socks.")
-    print("[!] IPv6 is NOT tunneled and may leak. DNS behavior is OS-dependent.")
+    print("[!] IPv6 is NOT tunneled and may leak. DNS goes through the phone via TCP (TUN DNS 10.250.0.1).")
     print("    Press Ctrl+C to stop.\n")
 
     tun_proc = None
@@ -373,6 +517,7 @@ def run_tether():
                     original_settings = save_interface_settings(if_index)
 
                     configure_tun_interface(if_index)
+                    start_dns_forwarder(if_index)
                     assert_tunnel_route_for_ip(if_index, target_ip)
                     print(f"[+] Route for {TEST_HOST} ({target_ip}) uses the TUN.")
 
