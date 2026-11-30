@@ -24,7 +24,8 @@
         <service
             android:name=".MainActivity$TetherService"
             android:exported="false"
-            android:foregroundServiceType="specialUse">
+            android:foregroundServiceType="specialUse"
+            android:stopWithTask="false">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="USB tethering proxy service for routing device traffic" />

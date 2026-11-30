@@ -35,6 +35,13 @@ TUN_INTERFACE_METRIC = 5
 # cannot go through the tunnel. Fix: point Windows at the TUN IP for DNS
 # and run a local UDP-to-TCP forwarder that sends each DNS query over TCP
 # to 1.1.1.1:53 through the SOCKS5 proxy. DNS then goes through the phone.
+#
+# REVISED 2026-11-30 (see notes.md): the forwarder now binds its UDP
+# socket BEFORE Windows DNS is pointed at the TUN IP. The 2026-11-29
+# version configured DNS first and only then tried to bind, so a bind
+# failure left DNS pointed at a dead listener and broke all name
+# resolution while the tunnel looked up. That order is fixed here.
+# IPv4 TCP only. IPv6 is NOT tunneled and may leak. No UDP by design.
 TUN_DNS_IP = TUN_IP
 UPSTREAM_DNS_HOST = "1.1.1.1"
 UPSTREAM_DNS_PORT = 53
@@ -83,7 +90,8 @@ def ps(command, check=True, timeout=30):
             capture_output=True, text=True, timeout=timeout
         )
         if check and result.returncode != 0:
-            raise RuntimeError(f"PowerShell failed: {result.stderr.strip()}")
+            detail = result.stderr.strip() or result.stdout.strip() or "no output"
+            raise RuntimeError(f"PowerShell failed: {detail}")
         return result.stdout.strip()
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"PowerShell command timed out: {command[:80]}...")
@@ -211,22 +219,36 @@ def configure_tun_dns(if_index):
     ps(f"Set-DnsClientServerAddress -InterfaceIndex {if_index} -ServerAddresses '{TUN_DNS_IP}' -ErrorAction Stop")
     print(f"[+] Set TUN DNS server to {TUN_DNS_IP} (DNS goes through the phone via TCP)")
 
+def recv_exact(sock, n):
+    # A single recv() can return fewer bytes than asked for (TCP
+    # segmentation). The old code did one recv(2) / recv(10) and trusted
+    # it, so a short read could pass a bad reply or fail a good one.
+    data = b""
+    while len(data) < n:
+        chunk = sock.recv(n - len(data))
+        if not chunk:
+            raise RuntimeError("SOCKS5 reply closed early")
+        data += chunk
+    return data
+
 def socks5_connect_tcp(host, port, timeout=10):
     sock = socket.create_connection(("127.0.0.1", SOCKS5_PORT), timeout=timeout)
-    sock.settimeout(timeout)
-    sock.sendall(b"\x05\x01\x00")
-    resp = sock.recv(2)
-    if resp != b"\x05\x00":
+    try:
+        sock.settimeout(timeout)
+        sock.sendall(b"\x05\x01\x00")
+        resp = recv_exact(sock, 2)
+        if resp != b"\x05\x00":
+            raise RuntimeError("SOCKS5 greeting failed")
+        ip_bytes = socket.inet_aton(host)
+        req = b"\x05\x01\x00\x01" + ip_bytes + port.to_bytes(2, "big")
+        sock.sendall(req)
+        hdr = recv_exact(sock, 10)
+        if hdr[0] != 0x05 or hdr[1] != 0x00:
+            raise RuntimeError("SOCKS5 CONNECT failed")
+        return sock
+    except Exception:
         sock.close()
-        raise RuntimeError("SOCKS5 greeting failed")
-    ip_bytes = socket.inet_aton(host)
-    req = b"\x05\x01\x00\x01" + ip_bytes + port.to_bytes(2, "big")
-    sock.sendall(req)
-    hdr = sock.recv(10)
-    if len(hdr) < 2 or hdr[0] != 0x05 or hdr[1] != 0x00:
-        sock.close()
-        raise RuntimeError("SOCKS5 CONNECT failed")
-    return sock
+        raise
 
 def dns_query_via_socks(query):
     tcp_query = len(query).to_bytes(2, "big") + query
@@ -250,49 +272,69 @@ def dns_query_via_socks(query):
     finally:
         sock.close()
 
+# Cap concurrent DNS handler threads: one thread per query, unbounded,
+# could exhaust the process if a client floods queries. 32 is plenty for
+# a single-user tether; excess queries are dropped, not queued forever.
+DNS_MAX_THREADS = 32
+_dns_thread_sem = threading.BoundedSemaphore(DNS_MAX_THREADS)
+
 def dns_forwarder_loop(udp_sock, stop_event):
     while not stop_event.is_set():
         try:
             udp_sock.settimeout(0.5)
-            data, addr = udp_sock.recvfrom(4096)
+            # 8192, not 4096: EDNS / large answers can exceed 4096 bytes
+            # and the old buffer silently truncated them.
+            data, addr = udp_sock.recvfrom(8192)
         except socket.timeout:
             continue
         except OSError:
             break
         if len(data) < 12:
             continue
+        if not _dns_thread_sem.acquire(blocking=False):
+            print("[DNS] Too many concurrent queries, dropping one.")
+            continue
         def _handle(data=data, addr=addr):
             try:
                 resp = dns_query_via_socks(data)
                 udp_sock.sendto(resp, addr)
             except Exception as e:
-                print(f"[!] DNS query failed: {e}")
+                print(f"[DNS] Query failed: {e}")
+            finally:
+                _dns_thread_sem.release()
         threading.Thread(target=_handle, daemon=True).start()
 
 dns_stop_event = None
 dns_thread = None
 dns_sock = None
 dns_saved = None
+dns_active = False
 
 def start_dns_forwarder(if_index):
-    global dns_stop_event, dns_thread, dns_sock, dns_saved
-    dns_saved = save_dns_settings(if_index)
-    configure_tun_dns(if_index)
+    global dns_stop_event, dns_thread, dns_sock, dns_saved, dns_active
+    # BUG FIX (2026-11-30): bind FIRST, then point Windows DNS at the
+    # TUN IP. The old order configured DNS first, so a bind failure left
+    # DNS pointed at 10.250.0.1 with nothing listening and broke every
+    # name lookup while the tunnel looked healthy.
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.bind((TUN_DNS_IP, DNS_LISTEN_PORT))
     except OSError as e:
-        print(f"[!] DNS forwarder could not bind {TUN_DNS_IP}:{DNS_LISTEN_PORT}: {e} (DNS fix inactive, tunnel still works)")
+        print(f"[DNS] Forwarder could not bind {TUN_DNS_IP}:{DNS_LISTEN_PORT}: {e}")
+        print("[DNS] DNS left unchanged, names will resolve via the old servers. Tunnel still works, DNS fix is INACTIVE.")
         return False
+    dns_saved = save_dns_settings(if_index)
+    configure_tun_dns(if_index)
     dns_sock = s
     dns_stop_event = threading.Event()
     dns_thread = threading.Thread(target=dns_forwarder_loop, args=(s, dns_stop_event), daemon=True)
     dns_thread.start()
-    print(f"[+] DNS forwarder listening on {TUN_DNS_IP}:{DNS_LISTEN_PORT}, upstream {UPSTREAM_DNS_HOST} via SOCKS5 TCP")
+    dns_active = True
+    print(f"[DNS] Forwarder listening on {TUN_DNS_IP}:{DNS_LISTEN_PORT}, upstream {UPSTREAM_DNS_HOST} via SOCKS5 TCP")
     return True
 
 def stop_dns_forwarder(if_index=None):
-    global dns_stop_event, dns_thread, dns_sock, dns_saved
+    global dns_stop_event, dns_thread, dns_sock, dns_saved, dns_active
     if dns_stop_event is not None:
         dns_stop_event.set()
     if dns_sock is not None:
@@ -303,9 +345,12 @@ def stop_dns_forwarder(if_index=None):
     dns_sock = None
     dns_thread = None
     dns_stop_event = None
-    if if_index is not None and dns_saved is not None:
+    # Only restore DNS if this run actually changed it. The old code
+    # restored whenever dns_saved was set, even after a failed bind.
+    if if_index is not None and dns_active and dns_saved is not None:
         restore_dns_settings(if_index, dns_saved)
-        dns_saved = None
+    dns_saved = None
+    dns_active = False
 
 def resolve_test_ipv4():
     try:
@@ -327,6 +372,22 @@ def assert_tunnel_route_for_ip(if_index, ip):
 
     if int(route["InterfaceIndex"]) != if_index or route["NextHop"] != TUN_GATEWAY:
         raise RuntimeError(f"Destination {ip} does not select the TUN route: {route}")
+
+def warn_ipv6_leak():
+    # IPv6 is NOT tunneled. If an IPv6 default route exists, IPv6
+    # traffic goes out the physical adapter and leaks the real IP.
+    # This is a warning only: disabling IPv6 system-wide is invasive,
+    # so the script does not do it by itself. Tell the user plainly.
+    try:
+        out = ps("Get-NetRoute -AddressFamily IPv6 -DestinationPrefix '::/0' -ErrorAction SilentlyContinue | Select-Object -First 1 InterfaceAlias | ConvertTo-Json -Compress", check=False)
+        if out and out.strip() not in ("", "null"):
+            print("[!] IPv6 LEAK WARNING: an IPv6 default route exists. IPv6 traffic is NOT tunneled.")
+            print("    To stop the leak, disable IPv6 on your physical adapters (Network adapter settings),")
+            print("    or run: Set-NetAdapterBinding -Name '<adapter>' -ComponentID ms_tcpip6 -Enabled $false")
+        else:
+            print("[+] No IPv6 default route found, no IPv6 leak path seen.")
+    except Exception as e:
+        print(f"[!] Could not check IPv6 routes: {e}")
 
 # ------------------------------------------------------------
 # SNI HTTPS connector (clean, no monkey-patching)
@@ -385,7 +446,9 @@ def remove_tunnel_config(if_index):
 # ------------------------------------------------------------
 tunnel_iface_idx = None
 original_settings = None
-original_dns = None
+# NOTE: an unused `original_dns` global was here in the 2026-11-29
+# version. It was never assigned or read. DNS state lives in
+# dns_saved / dns_active in the forwarder section. Removed 2026-11-30.
 
 def cleanup():
     global tunnel_iface_idx, original_settings
@@ -451,8 +514,12 @@ def setup_adb_forward():
         result = subprocess.run([ADB_BIN, "forward", f"tcp:{SOCKS5_PORT}", f"tcp:{SOCKS5_PORT}"], capture_output=True, text=True, timeout=10)
     except subprocess.TimeoutExpired:
         raise RuntimeError("ADB forward timed out.")
-    if result.returncode != 0 or ("error" in result.stderr.lower() and "not found" not in result.stderr.lower()):
-        raise RuntimeError(f"ADB forward failed: {result.stderr.strip()}")
+    err = result.stderr.strip()
+    # Old check only looked for the word "error" and missed failures
+    # like "more than one device/emulator", which has no "error" in it
+    # and would have been reported as success.
+    if result.returncode != 0 or any(w in err.lower() for w in ("error", "more than one", "no devices", "device not found", "unauthorized")):
+        raise RuntimeError(f"ADB forward failed: {err or result.stdout.strip()}")
     print("[+] ADB port forward established.")
 
 def wait_for_socks(port=1080, timeout=8):
@@ -481,13 +548,17 @@ def run_tether():
             sys.exit(1)
 
     print("\n" + "="*50)
-    print("   OPENTETHER SYSTEM ROUTER")
+    print("   OPENTETHER SYSTEM ROUTER  (FedNet Open Tether)")
     print("="*50)
-    print("[!] Routes preferred IPv4 default-route traffic via Wintun/tun2socks.")
-    print("[!] IPv6 is NOT tunneled and may leak. DNS goes through the phone via TCP (TUN DNS 10.250.0.1).")
+    print("    IPv4 TCP only. IPv6 is NOT tunneled and may leak.")
+    print("    DNS: Windows points at TUN 10.250.0.1, forwarded over TCP")
+    print("    to 1.1.1.1:53 through the phone SOCKS5 proxy. No UDP by design.")
+    print("    No --dns flag: tun2socks v2.7.0 does not have one.")
     print("    Press Ctrl+C to stop.\n")
+    warn_ipv6_leak()
 
     tun_proc = None
+    public_ip = None
     while True:
         try:
             try:
@@ -528,8 +599,8 @@ def run_tether():
                     tun_proc = None
                     raise
 
-            print("\n[!] TUNNEL ACTIVE – Validated IPv4 traffic to test destination routed through TUN/SOCKS.")
-            print(f"    Egress IP: {public_ip}")
+            print("\n[!] TUNNEL ACTIVE - Validated IPv4 traffic to test destination routed through TUN/SOCKS.")
+            print(f"    Egress IP: {public_ip if public_ip else 'unknown (test did not return one)'}")
             print("    Press Ctrl+C to stop.\n")
 
             while True:

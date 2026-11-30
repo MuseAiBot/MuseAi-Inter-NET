@@ -1,3 +1,20 @@
-<REAL-64-HEX-TUN2SOCKS-HASH>  tun2socks-windows-amd64.zip
-07C256185D6EE3652E09FA55C0B673E2624B565E02C4B9091C79CA7D2F24EF51  wintun-0.14.1.zip
-<REAL-64-HEX-ADB-HASH>  platform-tools-34.0.5-windows.zip
+# Open Tether (FedNet Open Tether) - SHA-256 checksums for bundled downloads
+# Verified 2026-11-30 by downloading each file from its official source and
+# hashing it locally. Do not edit a hash by hand.
+#
+# tun2socks-windows-amd64.zip - xjasonlyu/tun2socks v2.7.0, same URL the
+#   build workflow downloads. Verified 2026-11-30, 4,640,541 bytes.
+# wintun-0.14.1.zip - https://www.wintun.net/builds/wintun-0.14.1.zip
+#   Verified 2026-11-30, 750,540 bytes. This hash was already in the repo
+#   and matched the fresh download exactly.
+# platform-tools_r34.0.5-windows.zip - Google, platform-tools r34.0.5
+#   Verified 2026-11-30, 5,909,544 bytes. Filename in the old file was
+#   "platform-tools-34.0.5-windows.zip"; the real Google file is named
+#   "platform-tools_r34.0.5-windows.zip", corrected here.
+#   WARNING: the build workflow (.github/workflows/build.yml) currently
+#   downloads platform-tools-latest-windows.zip, NOT r34.0.5. This hash
+#   therefore does NOT verify the CI download. Pin the workflow to
+#   r34.0.5 before this entry can be used to verify a build.
+c5d46e9452f6c9cc7c15ab9158d6d6a0169ceecd6bca019ce476b49337d2be43  tun2socks-windows-amd64.zip
+07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51  wintun-0.14.1.zip
+3f8320152704377de150418a3c4c9d07d16d80a6c0d0d8f7289c22c499e33571  platform-tools_r34.0.5-windows.zip

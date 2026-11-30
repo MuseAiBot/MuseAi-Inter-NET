@@ -18,22 +18,45 @@ import android.widget.TextView;
 
 import java.io.*;
 import java.net.*;
+import java.nio.charset.StandardCharsets;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 
+/**
+ * FedNet Open Tether - Android phone side.
+ *
+ * Basic TCP-only SOCKS5 proxy on port 1080, exposed over ADB.
+ * No VpnService, no UDP ASSOCIATE, IPv4 TCP only, by design.
+ * The Windows desktop side forwards port 1080 over ADB.
+ */
 public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         TextView tv = new TextView(this);
-        tv.setText("OpenTether\nUSB SOCKS5 proxy active on port 1080.\nConnect the Windows OpenTether client.");
+        tv.setText("FedNet Open Tether\n"
+                + "USB SOCKS5 proxy on port 1080, TCP only.\n"
+                + "Status: foreground service running.\n"
+                + "Connect the Windows Open Tether client over USB.\n"
+                + "No VpnService, no UDP, IPv4 TCP only.");
         tv.setTextSize(18);
         tv.setPadding(40, 40, 40, 40);
         setContentView(tv);
 
-        // Restart fix: ask Android not to kill the service for battery saving.
-        // START_STICKY alone is not enough on most phones, the exemption is
-        // what keeps the service alive after the app is swiped away.
+        // Only start the service once per activity creation. Without this
+        // guard, a rotation recreates the activity and re-fires the battery
+        // exemption dialog and a second startForegroundService call.
+        if (savedInstanceState != null) {
+            return;
+        }
+
+        // Restart fix (2026-11-29, verified still in place): ask Android not
+        // to kill the service for battery saving. START_STICKY alone is not
+        // enough on most phones, the exemption is what keeps the service
+        // alive after the app is swiped away.
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
@@ -46,19 +69,31 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) {
         }
 
-        Intent intent = new Intent(this, TetherService.class);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            startForegroundService(intent);
-        } else {
-            startService(intent);
+        try {
+            Intent intent = new Intent(this, TetherService.class);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(intent);
+            } else {
+                startService(intent);
+            }
+        } catch (Exception ignored) {
+            // Starting a foreground service can throw if the app is in the
+            // background on newer Android versions. Do not crash the activity.
         }
     }
 
     public static class TetherService extends Service {
+        private static final int SOCKS_PORT = 1080;
+        // Wake lock safety timeout: 12 hours. The lock is released in
+        // onDestroy, this only stops a leaked lock draining the battery
+        // forever if the service is killed without onDestroy running.
+        private static final long WAKE_LOCK_TIMEOUT_MS = 12L * 60L * 60L * 1000L;
+
         private ServerSocket serverSocket;
         private final ExecutorService acceptPool = Executors.newSingleThreadExecutor();
         private final ExecutorService handshakePool = Executors.newFixedThreadPool(8);
-        private final ExecutorService relayPool = Executors.newFixedThreadPool(32);
+        private final ExecutorService relayPool = Executors.newFixedThreadPool(64);
+        private final Set<Socket> activeSockets = ConcurrentHashMap.newKeySet();
         private volatile boolean isRunning = true;
         private PowerManager.WakeLock wakeLock;
 
@@ -84,16 +119,13 @@ public class MainActivity extends Activity {
         public void onCreate() {
             super.onCreate();
             PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "OpenTether::WakeLock");
-            wakeLock.acquire();
+            if (pm != null) {
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "OpenTether::WakeLock");
+                wakeLock.acquire(WAKE_LOCK_TIMEOUT_MS);
+            }
 
             createNotificationChannel();
-            Notification notification = new Notification.Builder(this, "tether_channel")
-                    .setContentTitle("OpenTether Active")
-                    .setContentText("USB SOCKS5 proxy running")
-                    .setSmallIcon(android.R.drawable.ic_menu_share)
-                    .build();
-
+            Notification notification = buildNotification();
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
             } else {
@@ -101,6 +133,23 @@ public class MainActivity extends Activity {
             }
 
             startSocksServer();
+        }
+
+        private Notification buildNotification() {
+            // Notification.Builder(Context, channelId) only exists on API 26+.
+            // The old code used it unconditionally and would crash on older phones.
+            Notification.Builder builder;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                builder = new Notification.Builder(this, "tether_channel");
+            } else {
+                builder = new Notification.Builder(this);
+            }
+            return builder
+                    .setContentTitle("OpenTether Active")
+                    .setContentText("USB SOCKS5 proxy running on port 1080, TCP only")
+                    .setSmallIcon(android.R.drawable.ic_menu_share)
+                    .setOngoing(true)
+                    .build();
         }
 
         private void createNotificationChannel() {
@@ -116,7 +165,7 @@ public class MainActivity extends Activity {
             acceptPool.execute(() -> {
                 try {
                     serverSocket = new ServerSocket(
-                        1080,
+                        SOCKS_PORT,
                         50,
                         InetAddress.getByName("127.0.0.1")
                     );
@@ -128,15 +177,22 @@ public class MainActivity extends Activity {
                                 closeQuietly(clientSocket);
                                 break;
                             }
+                            activeSockets.add(clientSocket);
                             handshakePool.execute(() -> handleSocksClient(clientSocket));
                         } catch (SocketTimeoutException e) {
                             // re-check loop
                         }
                     }
                 } catch (BindException e) {
+                    // Old code only printed the stack trace and left the
+                    // service claiming to be Active with nothing listening
+                    // on port 1080. A bind failure means the proxy is dead,
+                    // so stop the service instead of lying about it.
                     e.printStackTrace();
+                    stopSelf();
                 } catch (IOException e) {
                     e.printStackTrace();
+                    stopSelf();
                 }
             });
         }
@@ -192,6 +248,8 @@ public class MainActivity extends Activity {
                     return;
                 }
                 if (cmd != 1) {
+                    // CONNECT only. BIND (2) and UDP ASSOCIATE (3) are
+                    // refused on purpose: this proxy is TCP only.
                     sendSocksFailure(out, 0x07);
                     closeQuietly(client);
                     return;
@@ -204,10 +262,19 @@ public class MainActivity extends Activity {
                     targetHost = InetAddress.getByAddress(ip).getHostAddress();
                 } else if (atyp == 3) {
                     int len = in.read();
+                    if (len < 1) {
+                        // Old code did new byte[len] with len == -1 on EOF,
+                        // which threw NegativeArraySizeException, an unchecked
+                        // exception that escaped this method and leaked the
+                        // client socket. A zero-length domain is also invalid.
+                        closeQuietly(client);
+                        return;
+                    }
                     byte[] domain = new byte[len];
                     readFully(in, domain);
-                    targetHost = new String(domain);
+                    targetHost = new String(domain, StandardCharsets.US_ASCII);
                 } else {
+                    // atyp 4 (IPv6) and anything else: not supported, IPv4 only.
                     sendSocksFailure(out, 0x08);
                     closeQuietly(client);
                     return;
@@ -219,6 +286,7 @@ public class MainActivity extends Activity {
 
                 // ---- Outbound connection ----
                 targetSocket = new Socket();
+                activeSockets.add(targetSocket);
                 targetSocket.connect(new InetSocketAddress(targetHost, targetPort), 10_000);
 
                 // ---- Success ----
@@ -231,8 +299,9 @@ public class MainActivity extends Activity {
                 targetSocket.setSoTimeout(0);
 
                 Socket target = targetSocket;
-                relayPool.execute(() -> relayStream(client, target));
-                relayPool.execute(() -> relayStream(target, client));
+                AtomicInteger directionsDone = new AtomicInteger(0);
+                relayPool.execute(() -> relayStream(client, target, directionsDone));
+                relayPool.execute(() -> relayStream(target, client, directionsDone));
 
             } catch (ConnectException e) {
                 if (out != null && methodAccepted && !connectResponseSent) {
@@ -255,30 +324,50 @@ public class MainActivity extends Activity {
             }
         }
 
-        private void relayStream(Socket source, Socket destination) {
-            try (InputStream in = source.getInputStream();
-                 OutputStream out = destination.getOutputStream()) {
+        private void relayStream(Socket source, Socket destination, AtomicInteger directionsDone) {
+            boolean cleanEof = false;
+            try {
+                InputStream in = source.getInputStream();
+                OutputStream out = destination.getOutputStream();
                 byte[] buffer = new byte[8192];
                 int count;
                 while ((count = in.read(buffer)) != -1) {
                     out.write(buffer, 0, count);
                     out.flush();
                 }
+                cleanEof = true;
             } catch (IOException ignored) {
             } finally {
-                closeQuietly(source);
-                closeQuietly(destination);
+                if (cleanEof) {
+                    // Half-close: one direction finished cleanly, so shut
+                    // down the destination's output and let the other
+                    // direction finish. The old code closed both sockets
+                    // the moment either direction ended, which broke
+                    // connections that half-close (server sends FIN after
+                    // its response while the client still has data to send).
+                    try { destination.shutdownOutput(); } catch (IOException ignored) {}
+                    try { source.shutdownInput(); } catch (IOException ignored) {}
+                }
+                if (directionsDone.incrementAndGet() >= 2 || !cleanEof) {
+                    closeQuietly(source);
+                    closeQuietly(destination);
+                }
             }
         }
 
         private void closeQuietly(Socket socket) {
             if (socket != null) {
+                activeSockets.remove(socket);
                 try { socket.close(); } catch (IOException ignored) {}
             }
         }
 
         @Override
         public int onStartCommand(Intent intent, int flags, int startId) {
+            // Restart fix (2026-11-29): if Android kills the service it
+            // restarts it, onCreate re-binds port 1080 and re-acquires the
+            // wake lock. Intent is null on a sticky restart, and nothing
+            // here uses it, so that is safe.
             return START_STICKY;
         }
 
@@ -289,6 +378,13 @@ public class MainActivity extends Activity {
         public void onDestroy() {
             isRunning = false;
             try { if (serverSocket != null) serverSocket.close(); } catch (IOException ignored) {}
+            // Close every live client/target socket so relay threads do not
+            // linger after the service is destroyed. The old code only shut
+            // down the pools, and socket reads are not interrupted by that.
+            for (Socket s : activeSockets) {
+                try { s.close(); } catch (IOException ignored) {}
+            }
+            activeSockets.clear();
             acceptPool.shutdownNow();
             handshakePool.shutdownNow();
             relayPool.shutdownNow();
