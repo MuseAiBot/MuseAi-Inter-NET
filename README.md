@@ -1,5 +1,4 @@
 <div align="center">
-<img src="https://capsule-render.vercel.app/api?type=waving&color=0:7c5cfc,100:f472b6&height=180&section=header&text=MuseAi-Inter-NET&fontSize=42&fontColor=ffffff&animation=fadeIn" alt="MuseAi-Inter-NET banner" />
 # MuseAi-Inter-NET
 > OpenTether — an experimental IPv4 TCP-over-USB test tool using an Android SOCKS5 proxy over ADB on Windows.
 ![Muse AI](https://img.shields.io/badge/Muse%20AI-7c5cfc?style=for-the-badge)
@@ -7,6 +6,12 @@
 ![FedPromptly](https://img.shields.io/badge/FedPromptly-fedpromptly.com-ff7a59?style=flat-square)
 ![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
 </div>
+
+## Diagrams
+
+![How OpenTether moves traffic — phone to Windows over USB](images/how-it-works.png)
+![Current limitations — know them before you run it](images/limitations.png)
+![Build and run — five steps to a tethered test](images/build-and-run.png)
 ---
 
 <img width="2560" height="1440" alt="opentether-clay-piggybank" src="https://github.com/user-attachments/assets/6f0afd84-d24e-4efa-9b5b-3977b7282484" />
