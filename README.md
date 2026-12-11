@@ -1,5 +1,7 @@
 <div align="center">
 # MuseAi-Inter-NET
+
+![Inter Net](assets/hero.svg)
 > OpenTether — an experimental IPv4 TCP-over-USB test tool using an Android SOCKS5 proxy over ADB on Windows.
 ![Muse AI](https://img.shields.io/badge/Muse%20AI-7c5cfc?style=for-the-badge)
 ![museai](https://img.shields.io/badge/museai-7c5cfc?style=flat-square)
