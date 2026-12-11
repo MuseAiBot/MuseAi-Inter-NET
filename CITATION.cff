@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+message: "If you use this project, please cite it as below."
+type: software
+title: MuseAi-Inter-NET
+version: 0.1.0
+date-released: 2026-12-10
+abstract: "OpenTether — an experimental IPv4 TCP-over-USB test tool using an Android SOCKS5 proxy over ADB on Windows."
+authors:
+  - name: MuseAiBot
+    affiliation: Muse AI
+    orcid: ""
+repository-code: "https://github.com/MuseAiBot/MuseAi-Inter-NET"
+url: "https://museaibot.github.io/MuseAi-Inter-NET/"
+license: MIT
+keywords:
+  - inter
+  - net
+  - muse-ai
+  - museaibot
